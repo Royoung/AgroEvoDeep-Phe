@@ -1,6 +1,6 @@
 # ArgoEvoDeep-Phe
 
-Minimal code release for reproducing the model structure and training workflow of **ArgoEvoDeep-Phe**, a differentiable wheat phenology prediction model.
+Code release for reproducing the model structure and training workflow of **ArgoEvoDeep-Phe**, a differentiable wheat phenology prediction model.
 
 ## Overview
 
