@@ -1,8 +1,8 @@
 """Train the Daily TT Emulation Module.
 
-The module maps daily maximum/minimum temperature to daily thermal time
-increments. It is trained on APSIM-derived DeltaTT targets and later frozen by
-the joint phenology model.
+The module estimates daily thermal time (TT) from daily maximum and minimum
+temperatures using APSIM-derived daily TT as the training target. Its weights
+remain fixed during knowledge-guided training.
 """
 
 from argparse import ArgumentParser
@@ -11,16 +11,16 @@ from pathlib import Path
 import pandas as pd
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, random_split
 
 
 REPO_ROOT = Path(__file__).resolve().parent
 
 
 class TimeSeriesDataset(Dataset):
-    """One MID_year group is one variable-length temperature sequence."""
+    """Each MID_year identifies the daily records from one APSIM simulation run and year."""
 
-    def __init__(self, csv_path: Path, train: bool, split_year: int = 2000):
+    def __init__(self, csv_path: Path):
         df = pd.read_csv(csv_path)
         required = {"MID_year", "MaxT", "MinT", "DeltaTT"}
         missing = required - set(df.columns)
@@ -33,12 +33,6 @@ class TimeSeriesDataset(Dataset):
         self.keys = []
 
         for key, group in df.groupby("MID_year"):
-            year = int(str(key).rsplit("_", 1)[-1])
-            if train and year > split_year:
-                continue
-            if not train and year <= split_year:
-                continue
-
             features = group[["MaxT", "MinT"]].copy()
             features["MaxT"] = features["MaxT"] / 36.0
             features["MinT"] = features["MinT"] / 36.0
@@ -72,7 +66,7 @@ class TimeSeriesDataset(Dataset):
 
 
 class PiecewiseMLP(nn.Module):
-    """Daily temperature-to-TT emulator used as the frozen base module."""
+    """Daily TT Emulation Module used to reproduce the temperature response in APSIM."""
 
     def __init__(self, input_size: int = 2, hidden_size: int = 32, output_size: int = 1):
         super().__init__()
@@ -145,7 +139,7 @@ def parse_args():
     parser.add_argument(
         "--csv-path",
         type=Path,
-        default=REPO_ROOT / "data" / "pretraining" / "processed_climate_output_selected.csv",
+        default=REPO_ROOT / "data" / "pretraining" / "Final_climate_output.csv",
     )
     parser.add_argument(
         "--output-dir",
@@ -153,11 +147,10 @@ def parse_args():
         default=REPO_ROOT / "outputs" / "pretraining",
     )
     parser.add_argument("--model-name", default="ArgoEvoDeep-Phe_model_pretrain.pth")
-    parser.add_argument("--split-year", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=400)
     parser.add_argument("--learning-rate", type=float, default=1e-2)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=2026)
     return parser.parse_args()
 
 
@@ -166,8 +159,15 @@ def main():
     torch.manual_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    train_dataset = TimeSeriesDataset(args.csv_path, train=True, split_year=args.split_year)
-    test_dataset = TimeSeriesDataset(args.csv_path, train=False, split_year=args.split_year)
+    # Split complete APSIM run-year sequences into training and test sets in a 3:1 ratio.
+    dataset = TimeSeriesDataset(args.csv_path)
+    train_size = len(dataset) * 3 // 4
+    if train_size == 0:
+        raise ValueError("Pretraining requires at least two MID_year sequences.")
+    train_dataset, test_dataset = random_split(
+        dataset, [train_size, len(dataset) - train_size],
+        generator=torch.Generator().manual_seed(args.seed),
+    )
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=False)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
 

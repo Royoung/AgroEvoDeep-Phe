@@ -1,8 +1,8 @@
-"""Train the joint ArgoEvoDeep-Phe phenology model.
+"""Train AgroEvoDeep-Phe for daily-scale maize phenology simulation.
 
-The model freezes the Daily TT Emulation Module, learns a daily TT adjustment
-module from weather windows, and updates grouped VGP/RGP TT thresholds through
-a differentiable phenological date loss.
+During knowledge-guided training, the Daily TT Emulation Module remains frozen.
+The Daily TT Adjustment Module and the VGP and RGP thermal thresholds in the
+Knowledge Base are jointly optimized using a differentiable loss on VGP and FGC durations.
 """
 
 from argparse import ArgumentParser
@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.cluster import KMeans
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
@@ -31,12 +32,14 @@ class TrainConfig:
     epochs: int = 200
     window: int = 7
     n_splits: int = 5
-    seed: int = 42
+    seed: int = 2026
     hidden_size: int = 48
     learning_rate_main: float = 1e-3
     learning_rate_tt: float = 1e-2
     patience: int = 30
     tt_reg_lambda: float = 3e-2
+    station_coords: Path = REPO_ROOT / "data" / "field" / "coord.xlsx"
+    heat_holdout_csv: Path = REPO_ROOT / "data" / "field" / "01_TT_Calculated_heat_ood.csv"
 
 
 def seed_all(seed: int) -> None:
@@ -66,27 +69,71 @@ def calc_metrics(y_true, y_pred):
     return rmse, r2, nrmse
 
 
-def read_ood_space_stations(station_map_csv: Path):
-    df = pd.read_csv(station_map_csv)
+def read_station_kinds(station_map_csv):
+    df = pd.read_csv(station_map_csv, dtype={"Station": str})
     required = {"Station", "Kind"}
     missing = required - set(df.columns)
     if missing:
         raise ValueError(f"Station map missing columns: {sorted(missing)}")
-    return set(df.loc[df["Kind"] == 0, "Station"].astype(str).str.strip())
+    df["Station"] = df["Station"].str.strip()
+    kinds = pd.to_numeric(df["Kind"], errors="raise")
+    if kinds.isna().any() or df["Station"].isna().any() or df["Station"].duplicated().any():
+        raise ValueError(f"Expected one valid Kind per station in {station_map_csv}")
+    return dict(zip(df["Station"], kinds))
 
 
-def five_fold_split(keys, n_splits: int, seed: int):
-    rng = np.random.RandomState(seed)
+def spatial_fold_split(keys, station_coords, n_splits=5, seed=2026):
+    """Cluster stations by their coordinates and hold out one spatial cluster per fold.
+
+    All years from a given station stay in the same fold.
+    """
+    if n_splits < 2:
+        raise ValueError("At least two spatial folds are required.")
     keys = list(keys)
-    rng.shuffle(keys)
-    fold_sizes = [(len(keys) + i) // n_splits for i in range(n_splits)]
+    key_stations = [parse_key_station_year(key)[0] for key in keys]
+    stations = sorted(set(key_stations))
+    coords = station_coords.loc[station_coords["Station"].isin(stations), ["Station", "Lon", "Lat"]].drop_duplicates()
+
+    duplicate_stations = coords.loc[coords["Station"].duplicated(), "Station"].tolist()
+    if duplicate_stations:
+        raise ValueError(f"站点坐标表 中这些域内站点有多组坐标: {duplicate_stations}")
+
+    coords = coords.set_index("Station").reindex(stations)
+    lon = pd.to_numeric(coords["Lon"], errors="coerce").to_numpy(dtype=float)
+    lat = pd.to_numeric(coords["Lat"], errors="coerce").to_numpy(dtype=float)
+    invalid = (~np.isfinite(lon)) | (~np.isfinite(lat)) | (np.abs(lon) > 180) | (np.abs(lat) > 90)
+    if invalid.any():
+        invalid_stations = coords.index[invalid].tolist()
+        raise ValueError(f"站点坐标表 缺少有效经纬度的域内站点: {invalid_stations}")
+    if len(np.unique(np.column_stack([lon, lat]), axis=0)) < n_splits:
+        raise ValueError(f"域内不同的站点坐标少于 {n_splits} 组，无法划分空间折")
+
+    # Cluster stations on the unit sphere to account for the change in east-west distance with latitude.
+    lon = np.deg2rad(lon)
+    lat = np.deg2rad(lat)
+    points = np.column_stack([
+        np.cos(lat) * np.cos(lon),
+        np.cos(lat) * np.sin(lon),
+        np.sin(lat),
+    ])
+    labels = KMeans(n_clusters=n_splits, random_state=seed, n_init=20).fit_predict(points)
+    if len(np.unique(labels)) != n_splits:
+        raise ValueError(f"K-means 未能生成 {n_splits} 个非空空间簇")
+
+    station_to_fold = dict(zip(stations, labels))
     folds = []
-    start = 0
-    for fold_size in fold_sizes:
-        val_keys = keys[start : start + fold_size]
-        train_keys = keys[:start] + keys[start + fold_size :]
+    for fold in range(n_splits):
+        train_keys = []
+        val_keys = []
+        for key, station in zip(keys, key_stations):
+            if station_to_fold[station] == fold:
+                val_keys.append(key)
+            else:
+                train_keys.append(key)
+        val_station_count = int(np.sum(labels == fold))
+        print(f"空间折 {fold + 1}/{n_splits} | 验证站点: {val_station_count} | "
+              f"训练样本: {len(train_keys)} | 验证样本: {len(val_keys)}")
         folds.append((train_keys, val_keys))
-        start += fold_size
     return folds
 
 
@@ -99,8 +146,14 @@ def normalize_features(df):
     return features
 
 
-def load_labels_and_targets(label_csv: Path, target_csv: Path):
-    labels = pd.read_csv(label_csv)
+def read_targets(source):
+    if isinstance(source, pd.DataFrame):
+        return source
+    return pd.read_csv(source)
+
+
+def load_labels_and_targets(label_csv: Path, target_csv):
+    labels = pd.read_csv(label_csv, dtype={"Station": str})
     required_labels = {"Station", "year", "V3", "HE", "MA"}
     missing_labels = required_labels - set(labels.columns)
     if missing_labels:
@@ -112,7 +165,7 @@ def load_labels_and_targets(label_csv: Path, target_csv: Path):
         year = int(row["year"])
         pheno_map[(station, year)] = (int(row["V3"]), int(row["HE"]), int(row["MA"]))
 
-    targets = pd.read_csv(target_csv)
+    targets = read_targets(target_csv)
     required_targets = {"Station_year", "VGP_target", "RGP_target"}
     missing_targets = required_targets - set(targets.columns)
     if missing_targets:
@@ -128,8 +181,8 @@ def load_labels_and_targets(label_csv: Path, target_csv: Path):
     return pheno_map, target_map
 
 
-def build_tt_levels(target_csv: Path, max_levels: int = 15, pad_value: float = 9999.0):
-    targets = pd.read_csv(target_csv)
+def build_tt_levels(target_csv, max_levels: int = 15, pad_value: float = 9999.0):
+    targets = read_targets(target_csv)
     key_col = "Station_year" if "Station_year" in targets.columns else "key"
     vgp_col = "VGP_target" if "VGP_target" in targets.columns else "VGP_TT"
     rgp_col = "RGP_target" if "RGP_target" in targets.columns else "RGP_TT"
@@ -176,13 +229,13 @@ def build_tt_levels(target_csv: Path, max_levels: int = 15, pad_value: float = 9
 
 
 class PhenologyDatasetJoint(Dataset):
-    """Field samples used by the joint VGP/RGP date model."""
+    """Field station-years with daily weather, observed VGP and FGC durations, and assigned VGP–RGP threshold pairs."""
 
     def __init__(
         self,
         feat_dir: Path,
         label_csv: Path,
-        target_csv: Path,
+        target_csv,
         window: int,
         include_keys=None,
     ):
@@ -271,7 +324,7 @@ def collate_joint(batch):
 
 
 class MLPModel(nn.Module):
-    """Architecture-compatible wrapper for the pretrained Daily TT emulator."""
+    """Daily TT Emulation Module with the architecture used during pretraining."""
 
     def __init__(self, input_size: int = 2, hidden_size: int = 32, output_size: int = 1):
         super().__init__()
@@ -287,7 +340,7 @@ class MLPModel(nn.Module):
 
 
 class WindowGRUScale(nn.Module):
-    """Daily TT Adjustment Module plus learnable VGP/RGP TT thresholds."""
+    """Daily TT Adjustment Module and phase-specific cultivar thermal thresholds in the Knowledge Base."""
 
     def __init__(
         self,
@@ -312,6 +365,7 @@ class WindowGRUScale(nn.Module):
         self.tt_range_vgp = float(tt_range_vgp)
         self.tt_range_rgp = float(tt_range_rgp)
 
+        # Freeze the Daily TT Emulation Module to preserve the APSIM-derived temperature response.
         self.base_mlp = mlp_model.mlp
         for parameter in self.base_mlp.parameters():
             parameter.requires_grad = False
@@ -338,6 +392,7 @@ class WindowGRUScale(nn.Module):
 
         vgp_id = vgp_id.long()
         rgp_id = rgp_id.long()
+        # Keep thermal-threshold group IDs fixed. Each fold learns threshold adjustments bounded by ±50 °C·d by default.
         vgp_delta = self.vgp_delta(vgp_id)
         rgp_delta = self.rgp_delta(rgp_id)
         tt_vgp = self.vgp_init[vgp_id] + self.tt_range_vgp * torch.tanh(vgp_delta)
@@ -409,6 +464,7 @@ def expected_day_from_cumulative_probability(cumulative_probability, mask, eps: 
 
 
 def date_loss_from_ids(id_vgp, id_rgp, mask_win, d1_true, dtotal_true):
+    # Compute expected VGP and FGC durations in days from the probabilities that each period has ended.
     d1_hat = expected_day_from_cumulative_probability(1.0 - id_vgp, mask_win)
     dtotal_hat = expected_day_from_cumulative_probability(1.0 - (id_vgp + id_rgp), mask_win)
     loss = torch.mean((d1_hat - d1_true) ** 2) + torch.mean((dtotal_hat - dtotal_true) ** 2)
@@ -566,11 +622,7 @@ def load_pretrained_mlp(mlp_model, checkpoint_path: Path):
         )
     else:
         state_dict = checkpoint
-    missing, unexpected = mlp_model.load_state_dict(state_dict, strict=False)
-    if missing:
-        print(f"MLP missing keys: {missing[:10]}")
-    if unexpected:
-        print(f"MLP unexpected keys: {unexpected[:10]}")
+    mlp_model.load_state_dict(state_dict, strict=True)
 
 
 def make_loader(dataset, batch_size: int, shuffle: bool):
@@ -585,15 +637,15 @@ def make_loader(dataset, batch_size: int, shuffle: bool):
 
 
 def split_keys(all_keys, station_map_csv: Path):
-    ood_space_stations = read_ood_space_stations(station_map_csv)
+    station_kinds = read_station_kinds(station_map_csv)
     keys_ood_space = []
     keys_ood_year = []
     keys_in_domain = []
     for key in all_keys:
         station, year = parse_key_station_year(key)
-        if station is None or year is None:
-            continue
-        if station in ood_space_stations:
+        if year is None or station not in station_kinds:
+            raise ValueError(f"Invalid year or unmapped station for {key} in {station_map_csv}")
+        if station_kinds[station] == 0:
             keys_ood_space.append(key)
         elif year >= 2022:
             keys_ood_year.append(key)
@@ -639,7 +691,7 @@ def build_optimizer(model, config: TrainConfig):
 
 def run_fold(
     config: TrainConfig,
-    target_csv: Path,
+    target_csv,
     output_dir: Path,
     train_keys,
     val_keys,
@@ -685,12 +737,14 @@ def run_fold(
                 print(f"Fold {fold_id}: early stopping at epoch {epoch}.")
                 break
 
+    if not np.isfinite(best_val):
+        raise ValueError(f"Fold {fold_id} did not produce a finite validation loss.")
     checkpoint = torch.load(best_path, map_location=device)
     model.load_state_dict(checkpoint["model"], strict=True)
     return model, val_loader, best_val
 
 
-def evaluate_key_set(config: TrainConfig, target_csv: Path, keys, model, device):
+def evaluate_key_set(config: TrainConfig, target_csv, keys, model, device):
     if not keys:
         return []
     dataset = PhenologyDatasetJoint(
@@ -706,14 +760,22 @@ def run_simulation(config: TrainConfig, sim_dir: Path, device):
         print(f"Missing target file, skipped: {target_csv}")
         return
 
+    # Exclude heat holdout station-years before fitting the thresholds and adjustment module or selecting checkpoints.
+    heat_keys = pd.read_csv(config.heat_holdout_csv, usecols=["Station_year"], dtype=str)["Station_year"].str.strip()
+    targets = pd.read_csv(target_csv)
+    targets["Station_year"] = targets["Station_year"].astype(str).str.strip()
+    targets = targets.loc[~targets["Station_year"].isin(heat_keys)].copy()
+    if targets.empty or targets["Station_year"].duplicated().any():
+        raise ValueError(f"Expected one target row per remaining station-year in {target_csv}")
+
     output_dir = sim_dir / "11_JointModel_Output"
     stage_dir = output_dir / "stage"
     output_dir.mkdir(parents=True, exist_ok=True)
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    key_to_vgp_id, key_to_rgp_id, init_vgp, init_rgp, nv, nr = build_tt_levels(target_csv)
+    key_to_vgp_id, key_to_rgp_id, init_vgp, init_rgp, nv, nr = build_tt_levels(targets)
     dataset_all = PhenologyDatasetJoint(
-        config.feat_dir, config.label_csv, target_csv, config.window, include_keys=None
+        config.feat_dir, config.label_csv, targets, config.window, include_keys=None
     )
     keys_in_domain, keys_ood_space, keys_ood_year = split_keys(
         dataset_all.keys, config.station_map_csv
@@ -728,7 +790,10 @@ def run_simulation(config: TrainConfig, sim_dir: Path, device):
         print(f"No in-domain keys available, skipped: {sim_dir}")
         return
 
-    folds = five_fold_split(keys_in_domain, n_splits=config.n_splits, seed=config.seed)
+    read_coords = pd.read_excel if Path(config.station_coords).suffix.lower() == ".xlsx" else pd.read_csv
+    coords = read_coords(config.station_coords, usecols=["Station", "Lon", "Lat"], dtype={"Station": str})
+    coords["Station"] = coords["Station"].str.strip()
+    folds = spatial_fold_split(keys_in_domain, coords, n_splits=config.n_splits, seed=config.seed)
     cv_metrics = []
     ood_space_metrics = []
     ood_year_metrics = []
@@ -737,7 +802,7 @@ def run_simulation(config: TrainConfig, sim_dir: Path, device):
     for fold_id, (train_keys, val_keys) in enumerate(folds, start=1):
         model, val_loader, best_val = run_fold(
             config,
-            target_csv,
+            targets,
             output_dir,
             train_keys,
             val_keys,
@@ -762,7 +827,7 @@ def run_simulation(config: TrainConfig, sim_dir: Path, device):
             cv_metrics.append((fold_id, metric))
         all_stage_rows.extend(val_rows)
 
-        ood_space_rows = evaluate_key_set(config, target_csv, keys_ood_space, model, device)
+        ood_space_rows = evaluate_key_set(config, targets, keys_ood_space, model, device)
         for row in ood_space_rows:
             row["set"] = "OOD_SPACE"
             row["fold"] = fold_id
@@ -777,7 +842,7 @@ def run_simulation(config: TrainConfig, sim_dir: Path, device):
                 ood_space_metrics.append((fold_id, metric))
             all_stage_rows.extend(ood_space_rows)
 
-        ood_year_rows = evaluate_key_set(config, target_csv, keys_ood_year, model, device)
+        ood_year_rows = evaluate_key_set(config, targets, keys_ood_year, model, device)
         for row in ood_year_rows:
             row["set"] = "OOD_YEAR"
             row["fold"] = fold_id
@@ -812,7 +877,7 @@ def parse_args():
     data_dir = REPO_ROOT / "data"
     field_dir = data_dir / "field"
     simulation_dir = data_dir / "simulations"
-    parser = ArgumentParser(description="Train the joint ArgoEvoDeep-Phe phenology model.")
+    parser = ArgumentParser(description="Train AgroEvoDeep-Phe for daily-scale maize phenology simulation.")
     parser.add_argument(
         "--feat-dir",
         type=Path,
@@ -845,11 +910,15 @@ def parse_args():
             simulation_dir / "07_4X4_Simulation",
         ],
     )
+    parser.add_argument("--station-coords", type=Path, default=field_dir / "coord.xlsx",
+                        help="Station, Lon and Lat for spatial fivefold cross-validation (.xlsx or .csv).")
+    parser.add_argument("--heat-holdout-csv", type=Path, default=field_dir / "01_TT_Calculated_heat_ood.csv",
+                        help="Station_year keys reserved for the heat holdout set.")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--window", type=int, default=7)
     parser.add_argument("--n-splits", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--hidden-size", type=int, default=48)
     parser.add_argument("--learning-rate-main", type=float, default=1e-3)
     parser.add_argument("--learning-rate-tt", type=float, default=1e-2)
@@ -866,6 +935,8 @@ def main():
         station_map_csv=args.station_map_csv,
         pretrained_mlp=args.pretrained_mlp,
         simulation_dirs=args.simulation_dirs,
+        station_coords=args.station_coords,
+        heat_holdout_csv=args.heat_holdout_csv,
         batch_size=args.batch_size,
         epochs=args.epochs,
         window=args.window,
